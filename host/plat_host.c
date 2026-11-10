@@ -1039,6 +1039,7 @@ int plat_bta_job_pending(void) { return host_env_n("FM1B_HOST_BTA_JOBS", &host_b
 void plat_bta_job(void) { host_bta_jobs++; }
 void plat_bta_job_keep(int on) { (void)on; }   /* (the device's own output muted then) */
 uint32_t plat_bta_job_inline(void) { return 0; }
+int plat_bta_rssi(void) { return bth_st >= PLAT_BTA_LINKED && bth_st <= PLAT_BTA_STREAMING ? -40 : 0; }
 void plat_bta_output(int to_device)
 {
     if (bth_st == PLAT_BTA_STREAMING)
