@@ -8,7 +8,13 @@ extern uint32_t _data_start[], _data_end[], _data_load[], _bss_start[], _bss_end
 extern uint32_t _pool_start[], _pool_end[], _rt_start[], _rt_end[], _rt_load[];
 extern uint32_t _spare_start[], _spare_end[];
 extern uint8_t _app_xip_end[];
+#if FM1B_BOOT_UPKR
+#include "boot_upkr.h"
+#define BOOT_SCRATCH_WORDS ((BOOT_UPKR_PROBS + 3u) / 4u)
+#else
 #include "boot_lzma.h"
+#define BOOT_SCRATCH_WORDS ((BOOT_LZMA_PROBS + 1u) / 2u)
+#endif
 
 /* --------------------------------------------------------------- audio --- */
 /* HALF_FRAMES (unity.c, from APP_BLOCK): the I2S half buffer, 256 frames = 5.8 ms at 44.1 kHz by default */
@@ -162,6 +168,11 @@ static void render_block(int32_t *o)                /* ALNK0: one half, measured
                                                      * FM1B_AUDIO_ASIDE 0 (the default): straight into the DMA's half */
 #endif
 
+#if FM1B_BT_AUDIO && FM1B_AUDIO_ASIDE && FM1B_AUDIO_AHEAD
+#include "bt_catch.c"                               /* the halves missed, made up for Bluetooth audio */
+static bt_catch_t bta_catch;
+#endif
+
 void fm1_alnk0_irq(void)                            /* via isr_alnk0 (hal/fm1_isr.S) */
 {
     uint8_t p = fm1_audio_pending();
@@ -170,6 +181,7 @@ void fm1_alnk0_irq(void)                            /* via isr_alnk0 (hal/fm1_is
         uint32_t half = fm1_audio_free_half();
 #if FM1B_AUDIO_ASIDE && FM1B_AUDIO_AHEAD
         uint32_t ok;
+        const uint32_t at = fm1_ticks();
         fm1_audio_ack_half();
         ok = audio_commit(half);                    /* the block rendered last time */
         render_block(aside);                        /* the next: one running past its half leaves the next half
@@ -181,6 +193,20 @@ void fm1_alnk0_irq(void)                            /* via isr_alnk0 (hal/fm1_is
                                                      * gets its time. Lateness never passes a block, so the main loop
                                                      * waits at most while the load stays just under 100 %: 0.6 s at
                                                      * 99 %, the watchdog's ~8 s far off) */
+#if FM1B_BT_AUDIO
+        bt_catch_block(&bta_catch, at, HALF_FRAMES * 544u, bta_streamed);
+#if FM1B_BT_STATS
+        if (bta_catch.on && !bta_catch.learn && (int32_t)(at - bta_catch.t) > (int32_t)(bta_owed * HALF_FRAMES * 544u))
+            bta_owed = (at - bta_catch.t) / (HALF_FRAMES * 544u);
+#endif
+        if (bt_catch_due(&bta_catch, at, fm1_ticks(), HALF_FRAMES * 544u, (fm1_audio_pending() & FM1_AUDIO_HALF) != 0)) {
+            render_block(aside);                    /* (for the stream: our own output is muted, so aside is zeros
+                                                     * either way) */
+            bta_caught++;
+        }
+#else
+        (void)at;
+#endif
         if (!ok) {
 #elif FM1B_AUDIO_ASIDE
         uint32_t ok;
@@ -311,6 +337,12 @@ void fm1_timer5_irq(void)
         uart_midi_poll();                           /* the TRS jack: same context, same queue */
 #endif
     }
+#if FELUCCA_OTA
+    else
+        usb_sx_tick();                              /* a streamed read (files.c): EP1 at every tick, not the poll's 2 kHz,
+                                                     * in the render too (meanwhile nothing else but the main loop's
+                                                     * pump, with the interrupts off, touches the SIE) */
+#endif
 #ifdef APP_TICK_FAST
     app_tick_fast();                                /* 10 kHz, nested in the render or not (plat_midi_rt) */
     usb_midi_rt_kick();                             /* what plat_midi_rt left while EP1 was busy (felucca-bsp usb.c) */
@@ -1785,25 +1817,32 @@ static void fm1_main(void)
     }
 }
 
-/* one boot-packed load image at rec (tools/boot_pack.py: magic, packed bytes, raw bytes, 0, the stream) into start .. end;
+/* one boot-packed load image at rec (tools/boot_pack.py: magic, packed bytes, raw bytes, CRC16 or 0, the stream) into start .. end;
  * the next record. The decoder's tables in the pool (cleared after, unused before). After Melodee's (main.c boot_image,
  * Kerem Kilic and Charles Vestal; with permission) */
 static __attribute__((noinline)) const uint32_t *boot_image(const uint32_t *rec, uint32_t *start, uint32_t *end)
 {
     uint32_t bytes = (uint32_t)((uintptr_t)end - (uintptr_t)start), packed;
-    if ((uintptr_t)(rec + 4) > (uintptr_t)_app_xip_end || rec[0] != BOOT_LZMA_MAGIC || rec[2] != bytes || rec[3] != 0)
+    if ((uintptr_t)(rec + 4) > (uintptr_t)_app_xip_end || rec[2] != bytes)
         fm1_enter_uboot();
     packed = rec[1];
-    if (packed > (uintptr_t)_app_xip_end - (uintptr_t)(rec + 4) ||
+    if (packed > (uintptr_t)_app_xip_end - (uintptr_t)(rec + 4))
+        fm1_enter_uboot();
+#if FM1B_BOOT_UPKR
+    if (rec[0] != BOOT_UPKR_MAGIC ||
+        !boot_upkr((uint8_t *)start, bytes, (const uint8_t *)(rec + 4), packed, (uint8_t *)_pool_start, rec[3]))
+#else
+    if (rec[0] != BOOT_LZMA_MAGIC || rec[3] != 0 ||
         !boot_lzma((uint8_t *)start, bytes, (const uint8_t *)(rec + 4), packed, (uint16_t *)_pool_start))
+#endif
         fm1_enter_uboot();
     return rec + 4 + (packed + 3u) / 4u;
 }
-_Static_assert(BOOT_LZMA_PROBS * 2u <= 65536u, "the boot decoder's tables fit the pool (its least, 64 KB)");
+_Static_assert(BOOT_SCRATCH_WORDS * 4u <= 65536u, "the boot decoder's tables fit the pool (its least, 64 KB)");
 
 void fm1_cstart(void)
 {
-    uint32_t *s, *d, p3, src, wdt;
+    uint32_t *d, p3, src, wdt;
 #if FM1B_CPU2
     fm1_cpu1_stop();                                /* a second core that a reset left running would read the RAM
                                                      * cleared below: held (registers only) */
@@ -1829,19 +1868,23 @@ void fm1_cstart(void)
     for (d = _spare_start; d < _spare_end; d++)     /* (NOINIT's spare room: zeroed as .bss, the records kept) */
         *d = 0;
     uint32_t *pool_dirty_end = _pool_end;           /* (where the boot decoder's tables may have left the RAM dirty) */
-    if (_rt_load[0] == BOOT_LZMA_MAGIC) {
-        /* the load images boot-packed (fm1.toml boot_pack, tools/boot_pack.py), .ram_text's then .data's, the decoder's
-         * tables in the pool, cleared after; one that does not unpack exactly: update mode */
-        const uint32_t *at = boot_image(_rt_load, _rt_start, _rt_end);
-        (void)boot_image(at, _data_start, _data_end);
-        if (_pool_start + (BOOT_LZMA_PROBS + 1u) / 2u > pool_dirty_end)   /* (a pool smaller than the tables: they run on
-                                                                          * into the packed SRAM's free part) */
-            pool_dirty_end = _pool_start + (BOOT_LZMA_PROBS + 1u) / 2u;
-    } else {
+#if !FM1B_BOOT_UPKR
+    if (_rt_load[0] != BOOT_LZMA_MAGIC) {
+        uint32_t *s;
         for (s = _data_load, d = _data_start; d < _data_end; s++, d++)
             *d = *s;
         for (s = _rt_load, d = _rt_start; d < _rt_end; s++, d++)
             *d = *s;
+    } else
+#endif
+    {
+        /* the load images boot-packed (fm1.toml boot_pack, tools/boot_pack.py), .ram_text's then .data's, the decoder's
+         * tables in the pool, cleared after; one that does not unpack exactly: update mode */
+        const uint32_t *at = boot_image(_rt_load, _rt_start, _rt_end);
+        (void)boot_image(at, _data_start, _data_end);
+        /* A small pool may borrow the free SRAM immediately after it. */
+        if (_pool_start + BOOT_SCRATCH_WORDS > pool_dirty_end)
+            pool_dirty_end = _pool_start + BOOT_SCRATCH_WORDS;
     }
     for (d = _pool_start; d < pool_dirty_end; d++)
         *d = 0;

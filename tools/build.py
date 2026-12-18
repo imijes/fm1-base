@@ -82,6 +82,9 @@ APP_DIR holds the app (app.h, app.c, its sources) and its fm1.toml:
   bt_audio_jobs = true       with bt_audio and cpu2: the app runs the stream's SBC frames as render jobs (plat.h plat_bta_job*,
                              FM1B_BTA_JOBS): 1,280 B more pool for the two kept frames. Off by default: the feed
                              encodes them, and the calls do nothing. Not with cpu2_fallback
+  bt_audio_buffer = 12       with bt_audio: packets (8.7 ms each, 24 at most) held back when the stream starts, then sent
+                             evenly, so a render that falls behind for a moment leaves no gap in the headphones (FM1B_BTA_BUFFER,
+                             bt/br/bt_pace.c). It adds that much latency and no RAM. Off (0) by default
   bt_audio_sim = true        with bt_audio: the host simulator and the browser emulator built with FM1B_BT_AUDIO, on
                              fm1-base's stand-in for plat_bta_* (the script's "bta add NAME"); off by default, so an
                              app keeps its own stand-in there (without FM1B_BT_AUDIO)
@@ -323,6 +326,9 @@ app.h); the build prints what it has.
   boot_pack = true           .ram_text and .data stored LZMA-packed (tools/boot_pack.py, Melodee's; device/boot_lzma.h): the
                              boot unpacks them, the decoder's tables in the pool before it is cleared (about 9 KB of
                              flash back on a large app)
+  boot_pack = "upkr"         instead use UPKR with a CRC16 per section (device/boot_upkr.h). Needs upkr on PATH or
+                             UPKR=/path/to/upkr for device builds. Install the tested revision with:
+                             cargo install --locked --git https://github.com/exoticorn/upkr --rev a9e56d9d50d1f64cab7590f2c584a12b173e7715 upkr
   ble_stack = "own"          with ble: Optimist's own Bluetooth stack (bt/: Henri David's, docs/bt/BLE-STACK.md;
                              FM1B_BLE_OWN) instead of JieLi's libraries: nothing of the SDK's linked, no shim
   ble_pairing = true         with ble_stack = "own": pairing and an encrypted link (LE legacy pairing, Just Works),
@@ -1141,6 +1147,14 @@ def bta_mem_flags():
     return ["-DFM1B_BTA_MEM=1"] if v == "app" and CONF.get("bt_audio") else []
 
 
+def bta_buffer_flags():
+    """fm1.toml bt_audio_buffer = N (with bt_audio): N packets of the stream held back, then sent evenly (bt/br/bt_pace.c)"""
+    v = CONF.get("bt_audio_buffer", 0)
+    if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 24:
+        raise SystemExit(f"build: fm1.toml bt_audio_buffer = {v!r}: 0 to 24 packets (8.7 ms each)")
+    return [f"-DFM1B_BTA_BUFFER={v}"] if v else []
+
+
 def bta_jobs_flags():
     """fm1.toml bt_audio_jobs = true (with bt_audio): the app runs the stream's SBC frames as render jobs (plat.h
     plat_bta_job*, FM1B_BTA_JOBS). It needs cpu2 (the jobs' lock is the two cores'), and not cpu2_fallback: a second core
@@ -1414,6 +1428,8 @@ def wifi_own_flags(host=False):
 def build_app():
     flags = [*CFLAGS, *FPU, *inc(BSP / "chip", BSP / "boards" / "fm1", SRC / "device", SRC / "include", SRC / "lib", APP, GEN,
                                  *(APP / d for d in CONF.get("include", []) + CONF.get("device_include", [])))]
+    if CONF.get("boot_pack") == "upkr":
+        flags.append("-DFM1B_BOOT_UPKR=1")
     if BLE and OWN:                               # the own stack: its units in the unity build (device/bt_own.c)
         flags += ["-DFM1B_BLE=1", "-DFM1B_BLE_OWN=1", *inc(SRC / "bt" / "ble", SRC / "bt" / "br")]
         if CONF.get("ble_central"):
@@ -1422,6 +1438,7 @@ def build_app():
                 flags.append("-DBLE_CENTRAL=3")
         if CONF.get("bt_audio"):                   # Bluetooth audio out (A2DP source, bt/br)
             flags += ["-DFM1B_BT_AUDIO=1", *bta_mem_flags()]
+            flags += bta_buffer_flags()            # the stream's buffer (bt_pace.c)
             flags += bta_jobs_flags()              # the app's render jobs encode the SBC frames (plat_bta_job*)
             if CONF.get("bt_log"):                 # its step-by-step lines on the radio's log (fm1_remote.py log)
                 flags.append("-DFM1B_BT_LOG=1")
@@ -1467,7 +1484,7 @@ def build_app():
         flags.append("-DFM1B_DBGSTATS=1")         # the debug stats in flash (device/dbgstats.c)
     if CONF.get("midi_stamp") and "FM1B_MIDI_STAMP" not in os.environ:
         flags.append("-DFM1B_MIDI_STAMP=1")       # MIDI in stamped where it lands (plat_midi_in_t24; unity.c)
-    for flag in ("FM1B_CDC", "FM1B_UAC", "FM1B_UAC_OUT", "FM1B_TRS", "FM1B_MIDI_STAMP", "FM1B_ERASE_SLICED"):
+    for flag in ("FM1B_CDC", "FM1B_UAC", "FM1B_UAC_OUT", "FM1B_TRS", "FM1B_MIDI_STAMP", "FM1B_ERASE_SLICED", "FM1B_BT_STATS"):
         v = os.environ.get(flag)    # unset: fm1.toml's, the app's (app.h) or the platform's default (device/unity.c)
         if v in ("0", "1"):
             flags.append(f"-D{flag}={v}")
@@ -1602,14 +1619,14 @@ def build_app():
     def symv(name):
         return int(re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M).group(1), 16)
     img = bytearray((OUT / "text.bin").read_bytes())
-    if CONF.get("boot_pack"):                     # boot_pack = true: .ram_text and .data stored LZMA-packed from _rt_load
+    if CONF.get("boot_pack"):                     # .ram_text and .data packed from _rt_load
         global BOOT_PACKED                        # (tools/boot_pack.py, Melodee's), main_fm1.c unpacks them
         raw = [(OUT / sect).read_bytes() if (OUT / sect).exists() else b"" for sect in boot_pack.SECTIONS]
         load = symv("_rt_load")
         if load % 4 or load - APP_XIP < len(img):
             raise SystemExit(f"_rt_load {load:#x}: not word aligned, or over the image")
         img += b"\xff" * (load - APP_XIP - len(img))
-        packed = boot_pack.pack_images(raw)
+        packed = boot_pack.pack_images(raw, upkr=CONF["boot_pack"] == "upkr")
         img += packed
         BOOT_PACKED = (sum(map(len, raw)), len(packed))
         img += b"\xff" * (-len(img) % 4)
@@ -1859,6 +1876,11 @@ def check(img, syms, dis, rt):
                          f"{sym('wifi_txb'):#x} / {sym('wifi_rxb'):#x} (below 0x01C20000)" + (", Ableton Link (GPL-3.0-only)" if LINK else ""))
     if os.environ.get("FM1B_POOL_SPARE", "").isdigit():   # an app's own build for itself (a demo build with mirror)
         spare = int(os.environ["FM1B_POOL_SPARE"])
+    if BOOT_PACKED:                               # the boot decoder runs from the flash alone (tools/boot_pack.py)
+        upkr = CONF.get("boot_pack") == "upkr"
+        errors += boot_pack.check_decoder(syms, dis, APP_XIP, APP_XIP + app_slot(), upkr=upkr)
+        codec = "UPKR" if upkr else "LZMA"
+        notes.append(f"boot_pack: .ram_text + .data {BOOT_PACKED[0]} B stored as {BOOT_PACKED[1]} B ({codec}, unpacked at boot)")
     if "SRAM" in LAYOUT:                          # device/app_packed.ld: one packed region, one budget
         org, size = LAYOUT["SRAM"]
         used = sym("_pool_end") - org
@@ -1866,16 +1888,10 @@ def check(img, syms, dis, rt):
                      f"free {size - used} B ({spare} kept spare)")
         if size - used < spare:                   # keep some of the SRAM spare
             errors.append(f"SRAM headroom {size - used} B < {spare} B")
-        if BOOT_PACKED:                           # the boot decoder runs from the flash alone (tools/boot_pack.py)
-            errors += boot_pack.check_decoder(syms, dis, APP_XIP, APP_XIP + app_slot())
-            notes.append(f"boot_pack: .ram_text + .data {BOOT_PACKED[0]} B stored as {BOOT_PACKED[1]} B (LZMA, unpacked at boot)")
         return errors, notes
     (_, rt_max), (_, ram), (_, pool_max) = LAYOUT["RAMTEXT"], LAYOUT["RAM"], LAYOUT["POOL"]   # (app.ld, app_wifi.ld)
     notes.append(f"image {len(img)} B; RAM code .ram_text {rt} B of {rt_max}; RAM .data+.bss {bss} B of {ram}; "
                  f"pool {pool} B of {pool_max}")
-    if BOOT_PACKED:                               # the boot decoder runs from the flash alone (tools/boot_pack.py)
-        errors += boot_pack.check_decoder(syms, dis, APP_XIP, APP_XIP + app_slot())
-        notes.append(f"boot_pack: .ram_text + .data {BOOT_PACKED[0]} B stored as {BOOT_PACKED[1]} B (LZMA, unpacked at boot)")
     if bss > ram:
         errors.append("RAM region overflow")
     if pool_max - pool < spare:                   # keep some of the pool spare
@@ -2340,6 +2356,8 @@ def build_web():
     emu.mkdir(parents=True, exist_ok=True)
     web_inc = [f"-I{d}" for d in (SRC / "host", SRC / "device", SRC / "include", SRC / "lib", APP, GEN, *(APP / d for d in CONF.get("include", [])))]
     wf = CONF.get("web_cflags", [])
+    if CONF.get("sd"):                       # (the card in memory, emu_web.c web_card_new: FatFs formats it; a card's
+        wf = [*wf, "-DFF_USE_MKFS=1", "-sALLOW_MEMORY_GROWTH=1"]   # files can be big)
     o2_objs = o2_objects("emcc", ["-O2", "-ffp-contract=off", "-std=gnu99", "-w", "-DPLAT_HOST", "-DPLAT_WEB", *wf, *opt_flags(), *web_inc],
                          emu / "o2")
     o2_objs += web_objects(["-O2", "-ffp-contract=off", "-std=gnu99", "-w", "-DPLAT_HOST", "-DPLAT_WEB", *wf, *opt_flags(), *web_inc],
@@ -2516,6 +2534,8 @@ def main():
             sys.stderr.write(r.stderr)
             raise SystemExit(f"build: conf_gen {c[0]} failed")
         CONF.update(parse_conf(r.stdout, c[0]))
+    if CONF.get("boot_pack", False) not in (False, True, "upkr"):
+        raise SystemExit('fm1.toml: boot_pack must be false, true (LZMA) or "upkr"')
     NAME = CONF.get("name", APP.name).lower()
     BLE = bool(CONF.get("ble")) and not a.no_ble
     OWN = BLE and CONF.get("ble_stack", "jieli") == "own"

@@ -174,11 +174,16 @@ run outside-hosts "$PY" tests/outside_hosts_test.py
 run fm1-ports "$PY" tests/fm1_ports_test.py
 run flash-ok sh -c "$CC -std=c99 -Wall -Wextra -Werror -o $OUT/flash_ok_test tests/flash_ok_test.c && $OUT/flash_ok_test"   # device/fm1_flash_ok.h: the flash parts the storage may use
 run midi-rel sh -c "$CC -O2 -std=c99 -Wall -Wextra -Werror -o $OUT/midi_rel_test tests/midi_rel_test.c && $OUT/midi_rel_test"   # include/midi_rel.h
-run boot-pack sh tests/boot_pack_test.sh               # the boot's LZMA load images (boot_pack = true)
+run boot-pack sh tests/boot_pack_test.sh               # the boot's load images (LZMA and, when installed, UPKR)
 # the screen reader's firmware side (device/announce.c, the one copy: fm1-reader's tools/sync_announce.sh copies it to
 # the firmwares not on fm1-base): the protocol, the SAY frames, ann_later's settling
 run announce sh -c "$CC -std=c99 -Wall -Wextra -Werror -Wno-unused-function -o $OUT/announce_test tests/announce_test.c && \
     $OUT/announce_test"
+# the halves the render missed, made up while Bluetooth audio streams (device/bt_catch.c)
+run bt-catch sh -c "$CC -std=c99 -Wall -Wextra -Werror -O2 -Idevice -o $OUT/bt_catch_test tests/bt_catch_test.c && $OUT/bt_catch_test"
+# Bluetooth MIDI clock (device/ble_clock.c): the hold of ticks coming in back to its level after one late burst, a DAW's
+# early clock still held evenly; going out, no tick lost when the main loop stalls
+run ble-clock sh -c "$CC -std=c99 -Wall -Wextra -Werror -O2 -Idevice -o $OUT/ble_clock_test tests/ble_clock_test.c && $OUT/ble_clock_test"
 # the half rendered aside (device/audio_commit.c) over a simulated audio DMA: copied only while its half is free
 run audio-commit sh -c "$CC -std=c99 -Wall -Wextra -Werror -O2 -Idevice -o $OUT/audio_commit_test \
     tests/audio_commit_test.c && $OUT/audio_commit_test"
